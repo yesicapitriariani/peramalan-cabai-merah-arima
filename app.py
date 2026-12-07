@@ -1750,7 +1750,7 @@ def main() -> None:
                 use_container_width=True,
             )
 
-        display_fc_df = forecast_df.copy()
+        display_fc_df = forecast_df.copy() 
         display_fc_df["Tanggal"] = pd.to_datetime(display_fc_df["Tanggal"]).dt.strftime("%Y-%m-%d")
         display_fc_df["Prediksi"] = display_fc_df["Prediksi"].apply(lambda x: format_id_number(x, 0))
         display_fc_df["Batas Bawah (95%)"] = display_fc_df["Batas Bawah (95%)"].apply(lambda x: format_id_number(x, 0))
