@@ -1,7 +1,9 @@
 from __future__ import annotations
 
+import base64
 import io
 import warnings
+import zlib
 from pathlib import Path
 from typing import Any
 
@@ -55,22 +57,56 @@ def inject_custom_css() -> None:
 
         html, body, [class*="css"] {
             font-family: 'Plus Jakarta Sans', -apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif;
+            color-scheme: light;
         }
 
-        /* Latar belakang utama lembut bernuansa merah */
+        /* Latar belakang utama lembut bernuansa merah + pastikan teks selalu kontras gelap */
         .stApp {
             background: linear-gradient(180deg, #FFF9F9 0%, #FFF4F4 100%);
+            color: #2B0B0E;
+        }
+        .stApp p, .stApp span, .stApp label, .stApp li,
+        .stApp [data-testid="stMarkdownContainer"],
+        .stApp [data-testid="stWidgetLabel"] p {
+            color: #2B0B0E;
+        }
+        .stApp [data-testid="stCaptionContainer"] p {
+            color: #6B3A3E !important;
         }
 
-        /* Sidebar styling */
+        /* Sidebar styling dengan kontras teks tegas */
         section[data-testid="stSidebar"] {
             background: linear-gradient(180deg, #FFF2F2 0%, #FFE8E8 100%);
             border-right: 1px solid rgba(183, 28, 28, 0.14);
+            color: #2B0B0E;
+        }
+        section[data-testid="stSidebar"] p,
+        section[data-testid="stSidebar"] span,
+        section[data-testid="stSidebar"] label,
+        section[data-testid="stSidebar"] div[data-testid="stMarkdownContainer"] {
+            color: #2B0B0E !important;
+        }
+        section[data-testid="stSidebar"] [data-testid="stCaptionContainer"] p {
+            color: #6B3A3E !important;
         }
         section[data-testid="stSidebar"] .stMarkdown h2,
         section[data-testid="stSidebar"] .stMarkdown h3 {
-            color: #7F0000;
+            color: #7F0000 !important;
             font-weight: 700;
+        }
+        section[data-testid="stSidebar"] [data-baseweb="select"] > div,
+        section[data-testid="stSidebar"] input {
+            background-color: #FFFFFF !important;
+            color: #2B0B0E !important;
+            border-color: rgba(183, 28, 28, 0.25) !important;
+        }
+        section[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] {
+            background-color: #FFFFFF !important;
+            color: #2B0B0E !important;
+            border: 1.5px dashed #D32F2F !important;
+        }
+        section[data-testid="stSidebar"] [data-testid="stFileUploaderDropzone"] * {
+            color: #2B0B0E !important;
         }
 
         /* Header Banner Gradasi Merah */
@@ -78,12 +114,15 @@ def inject_custom_css() -> None:
             background: linear-gradient(135deg, #6E0D0D 0%, #B71C1C 48%, #E53935 100%);
             border-radius: 20px;
             padding: 1.85rem 2.2rem;
-            color: #FFFFFF;
+            color: #FFFFFF !important;
             margin-bottom: 1.4rem;
             box-shadow: 0 14px 32px rgba(183, 28, 28, 0.24);
             border: 1px solid rgba(255, 255, 255, 0.18);
             position: relative;
             overflow: hidden;
+        }
+        .hero-banner * {
+            color: #FFFFFF !important;
         }
         .hero-banner::after {
             content: "";
@@ -206,27 +245,32 @@ def inject_custom_css() -> None:
         .stTabs [data-baseweb="tab-list"] {
             gap: 8px;
             background-color: #FFFFFF;
-            padding: 6px;
+            padding: 6px 8px;
             border-radius: 14px;
             border: 1px solid rgba(211, 47, 47, 0.16);
             box-shadow: 0 4px 12px rgba(127, 0, 0, 0.04);
+            overflow-x: auto;
+            flex-wrap: nowrap;
         }
         .stTabs [data-baseweb="tab"] {
             height: 44px;
             border-radius: 10px;
-            padding: 0 18px;
+            padding: 0 16px;
             font-weight: 700;
-            font-size: 0.92rem;
+            font-size: 0.9rem;
             color: #6B2D32;
             background-color: transparent;
             border: none;
+            white-space: nowrap;
+            flex-shrink: 0;
             transition: all 0.2s ease;
         }
         .stTabs [data-baseweb="tab"]:hover {
             background-color: #FFF0F0;
             color: #B71C1C;
         }
-        .stTabs [aria-selected="true"] {
+        .stTabs [aria-selected="true"],
+        .stTabs [aria-selected="true"] * {
             background: linear-gradient(135deg, #B71C1C 0%, #E53935 100%) !important;
             color: #FFFFFF !important;
             box-shadow: 0 6px 14px rgba(211, 47, 47, 0.28);
@@ -238,8 +282,8 @@ def inject_custom_css() -> None:
         /* Tombol aksi utama & download */
         .stButton > button,
         .stDownloadButton > button {
-            background: linear-gradient(135deg, #B71C1C 0%, #E53935 100%);
-            color: #FFFFFF;
+            background: linear-gradient(135deg, #B71C1C 0%, #E53935 100%) !important;
+            color: #FFFFFF !important;
             border: none;
             border-radius: 12px;
             font-weight: 700;
@@ -247,11 +291,15 @@ def inject_custom_css() -> None:
             box-shadow: 0 6px 16px rgba(211, 47, 47, 0.24);
             transition: transform 0.2s ease, box-shadow 0.2s ease;
         }
+        .stButton > button *,
+        .stDownloadButton > button * {
+            color: #FFFFFF !important;
+        }
         .stButton > button:hover,
         .stDownloadButton > button:hover {
             transform: translateY(-2px);
             box-shadow: 0 10px 22px rgba(211, 47, 47, 0.34);
-            color: #FFFFFF;
+            color: #FFFFFF !important;
         }
 
         /* Section box / callout */
@@ -337,12 +385,27 @@ def render_kpi_card(
 # ==============================================================================
 # PEMUATAN & PRA-PEMROSESAN DATA
 # ==============================================================================
+EMBEDDED_SAMPLE_CSV_B64 = (
+    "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"
+)
+
+
+def _decode_embedded_sample_df() -> pd.DataFrame:
+    """Mendekode dataset contoh bawaan yang tertanam di dalam app.py."""
+    csv_bytes = zlib.decompress(base64.b64decode(EMBEDDED_SAMPLE_CSV_B64))
+    return pd.read_csv(io.BytesIO(csv_bytes))
+
+
 @st.cache_data(show_spinner=False)
 def load_sample_excel_bytes() -> bytes | None:
     """Membaca file Excel contoh bawaan sebagai bytes untuk tombol unduh."""
     if SAMPLE_XLSX_PATH.exists():
         return SAMPLE_XLSX_PATH.read_bytes()
-    return None
+    df = _decode_embedded_sample_df()
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        df.to_excel(writer, sheet_name="Data_Harian", index=False)
+    return buf.getvalue()
 
 
 @st.cache_data(show_spinner=False)
@@ -385,9 +448,8 @@ def load_builtin_sample() -> tuple[pd.DataFrame, str]:
     if SAMPLE_CSV_PATH.exists():
         df = pd.read_csv(SAMPLE_CSV_PATH)
         return df, "Dataset Bawaan: Harga Cabai Merah Harian Jawa Timur (2024–2026)"
-    raise FileNotFoundError(
-        "File dataset bawaan tidak ditemukan di folder `data/`. Silakan unggah file CSV atau Excel Anda."
-    )
+    df = _decode_embedded_sample_df()
+    return df, "Dataset Bawaan: Harga Cabai Merah Harian Jawa Timur (2024–2026)"
 
 
 def guess_default_columns(df: pd.DataFrame) -> tuple[str, str]:
@@ -954,8 +1016,9 @@ def build_forecast_chart(
     target_col: str,
     order: tuple[int, int, int],
     history_window: int | None,
+    unit_label: str = "Hari",
 ) -> go.Figure:
-    """Membuat grafik gabungan data historis, ramalan N periode, dan Confidence Interval 95%."""
+    """Membuat grafik gabungan data historis, ramalan N langkah ke depan, dan Confidence Interval 95%."""
     hist_plot = history_s.iloc[-history_window:] if history_window and len(history_s) > history_window else history_s
 
     fig = go.Figure()
@@ -1007,10 +1070,99 @@ def build_forecast_chart(
 
     fig = apply_modern_red_layout(
         fig,
-        f"Hasil Peramalan {len(forecast_df)} Periode ke Depan — ARIMA{order}",
+        f"Hasil Peramalan {len(forecast_df)} {unit_label} ke Depan — ARIMA{order}",
         target_col,
     )
     fig.update_layout(height=480)
+    return fig
+
+
+def build_forecast_detail_chart(
+    forecast_df: pd.DataFrame,
+    last_actual: float,
+    target_col: str,
+    order: tuple[int, int, int],
+    unit_label: str = "Hari",
+) -> go.Figure:
+    """Membuat grafik fokus khusus periode ramalan N langkah ke depan lengkap dengan label angka."""
+    dates = pd.to_datetime(forecast_df["Tanggal"])
+    date_labels = dates.dt.strftime("%d %b %Y")
+    preds = forecast_df["Prediksi"].values
+    lowers = forecast_df["Batas Bawah (95%)"].values
+    uppers = forecast_df["Batas Atas (95%)"].values
+
+    fig = go.Figure()
+
+    # Pita Confidence Interval 95%
+    fig.add_trace(
+        go.Scatter(
+            x=list(date_labels) + list(date_labels[::-1]),
+            y=list(uppers) + list(lowers[::-1]),
+            fill="toself",
+            fillcolor="rgba(229, 57, 53, 0.16)",
+            line=dict(color="rgba(255,255,255,0)"),
+            hoverinfo="skip",
+            name="Confidence Interval 95%",
+        )
+    )
+
+    # Batas Atas & Bawah tipis agar bisa dibaca saat hover
+    fig.add_trace(
+        go.Scatter(
+            x=date_labels,
+            y=uppers,
+            mode="lines",
+            name="Batas Atas (95%)",
+            line=dict(color="#FCA5A5", width=1.4, dash="dot"),
+            hovertemplate="%{x}<br>Batas Atas: %{y:,.0f}<extra></extra>",
+        )
+    )
+    fig.add_trace(
+        go.Scatter(
+            x=date_labels,
+            y=lowers,
+            mode="lines",
+            name="Batas Bawah (95%)",
+            line=dict(color="#FCA5A5", width=1.4, dash="dot"),
+            hovertemplate="%{x}<br>Batas Bawah: %{y:,.0f}<extra></extra>",
+        )
+    )
+
+    # Garis acuan nilai aktual terakhir
+    fig.add_hline(
+        y=last_actual,
+        line_dash="dash",
+        line_color=SLATE_MUTED,
+        line_width=1.5,
+        annotation_text=f"Aktual Terakhir: {format_id_number(last_actual)}",
+        annotation_position="bottom right",
+        annotation_font=dict(size=11, color=SLATE_DARK),
+    )
+
+    # Garis utama prediksi (tampilkan label angka langsung jika <= 15 titik)
+    show_labels = len(forecast_df) <= 15
+    fig.add_trace(
+        go.Scatter(
+            x=date_labels,
+            y=preds,
+            mode="lines+markers+text" if show_labels else "lines+markers",
+            name=f"Prediksi ARIMA{order}",
+            text=[format_id_number(v, 0) for v in preds] if show_labels else None,
+            textposition="top center",
+            textfont=dict(size=11, color=CRIMSON_DARK, family="JetBrains Mono, monospace"),
+            line=dict(color=RED_PRIMARY, width=3.2),
+            marker=dict(size=9, color="#FFFFFF", line=dict(color=RED_PRIMARY, width=2.6)),
+            hovertemplate="%{x}<br>Prediksi: <b>%{y:,.0f}</b><extra></extra>",
+        )
+    )
+
+    fig = apply_modern_red_layout(
+        fig,
+        f"Grafik Detail Proyeksi {len(forecast_df)} {unit_label} ke Depan — ARIMA{order}",
+        target_col,
+        xaxis_title=f"Tanggal ({unit_label} Ramalan)",
+    )
+    fig.update_layout(height=420)
     return fig
 
 
@@ -1173,7 +1325,7 @@ def main() -> None:
 
         n_periods = int(
             st.number_input(
-                f"Jumlah Periode Peramalan ({FREQ_MAP[freq_label]['label']} ke depan)",
+                f"Jumlah {FREQ_MAP[freq_label]['label']} Peramalan ke Depan",
                 min_value=1,
                 max_value=90,
                 value=7,
@@ -1667,12 +1819,14 @@ def main() -> None:
         end_pred = float(forecast_df["Prediksi"].iloc[-1])
         horizon_diff_pct = ((end_pred - last_actual) / last_actual * 100.0) if last_actual != 0 else 0.0
 
+        unit_label = FREQ_MAP[freq_label]["label"]
+
         f1, f2, f3, f4 = st.columns(4)
         with f1:
             d1_pct = forecast_df["Perubahan vs Terakhir (%)"].iloc[0]
             st.markdown(
                 render_kpi_card(
-                    "Prediksi Periode Berikutnya",
+                    f"Prediksi {unit_label} Berikutnya",
                     format_id_number(next_pred),
                     future_dates[0].strftime("%d %b %Y"),
                     badge_text=f"{'+' if d1_pct > 0 else ''}{d1_pct:.2f}%",
@@ -1683,7 +1837,7 @@ def main() -> None:
         with f2:
             st.markdown(
                 render_kpi_card(
-                    f"Rata-rata Ramalan ({n_periods} {FREQ_MAP[freq_label]['label']})",
+                    f"Rata-rata Ramalan ({n_periods} {unit_label})",
                     format_id_number(avg_pred),
                     f"Aktual terakhir: {format_id_number(last_actual)}",
                 ),
@@ -1694,14 +1848,14 @@ def main() -> None:
                 render_kpi_card(
                     "Rentang Proyeksi",
                     f"{format_id_number(min_pred)} — {format_id_number(max_pred)}",
-                    "Min — Maks selama horizon ramalan",
+                    f"Min — Maks selama {n_periods} {unit_label.lower()} ramalan",
                 ),
                 unsafe_allow_html=True,
             )
         with f4:
             st.markdown(
                 render_kpi_card(
-                    f"Proyeksi Akhir (Periode ke-{n_periods})",
+                    f"Proyeksi Akhir ({unit_label} ke-{n_periods})",
                     format_id_number(end_pred),
                     future_dates[-1].strftime("%d %b %Y"),
                     badge_text=f"{'+' if horizon_diff_pct > 0 else ''}{horizon_diff_pct:.2f}%",
@@ -1714,15 +1868,17 @@ def main() -> None:
 
         # Kontrol tampilan histori pada grafik ramalan
         window_options = {
-            "60 Periode Terakhir": 60,
-            "120 Periode Terakhir": 120,
-            "180 Periode Terakhir": 180,
+            f"14 {unit_label} Terakhir": 14,
+            f"30 {unit_label} Terakhir": 30,
+            f"60 {unit_label} Terakhir": 60,
+            f"120 {unit_label} Terakhir": 120,
+            f"180 {unit_label} Terakhir": 180,
             "Semua Data Historis": None,
         }
         chosen_win_label = st.selectbox(
-            "Rentang Tampilan Data Historis pada Grafik",
+            "Rentang Data Historis (Masa Lalu) yang Ditampilkan pada Grafik",
             options=list(window_options.keys()),
-            index=1 if len(ts_clean) > 120 else 3,
+            index=2 if len(ts_clean) > 60 else 5,
         )
 
         fig_forecast = build_forecast_chart(
@@ -1731,6 +1887,7 @@ def main() -> None:
             target_col=target_col,
             order=selected_order,
             history_window=window_options[chosen_win_label],
+            unit_label=unit_label,
         )
         st.plotly_chart(fig_forecast, use_container_width=True)
 
@@ -1745,12 +1902,14 @@ def main() -> None:
             st.download_button(
                 label="⬇️ Download Hasil CSV",
                 data=csv_bytes,
-                file_name=f"hasil_peramalan_arima_{n_periods}_periode.csv",
+                file_name=f"hasil_peramalan_arima_{n_periods}_{unit_label.lower()}.csv",
                 mime="text/csv",
                 use_container_width=True,
             )
 
-        display_fc_df = forecast_df.copy() 
+        st.markdown("<div style='height: 6px;'></div>", unsafe_allow_html=True)
+
+        display_fc_df = forecast_df.copy()
         display_fc_df["Tanggal"] = pd.to_datetime(display_fc_df["Tanggal"]).dt.strftime("%Y-%m-%d")
         display_fc_df["Prediksi"] = display_fc_df["Prediksi"].apply(lambda x: format_id_number(x, 0))
         display_fc_df["Batas Bawah (95%)"] = display_fc_df["Batas Bawah (95%)"].apply(lambda x: format_id_number(x, 0))
@@ -1759,6 +1918,20 @@ def main() -> None:
             lambda x: f"{'+' if x > 0 else ''}{x:.2f}%"
         )
         st.dataframe(display_fc_df, use_container_width=True, hide_index=True)
+
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.markdown(
+            f'<div class="section-title">📈 Grafik Detail Ramalan {n_periods} {unit_label} ke Depan</div>',
+            unsafe_allow_html=True,
+        )
+        fig_detail = build_forecast_detail_chart(
+            forecast_df=forecast_df,
+            last_actual=last_actual,
+            target_col=target_col,
+            order=selected_order,
+            unit_label=unit_label,
+        )
+        st.plotly_chart(fig_detail, use_container_width=True)
 
 
 if __name__ == "__main__":
