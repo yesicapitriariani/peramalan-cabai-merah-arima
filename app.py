@@ -813,6 +813,50 @@ def compute_metrics(y_true: np.ndarray, y_pred: np.ndarray) -> dict[str, float]:
     return {"mae": mae, "rmse": rmse, "mape": mape}
 
 
+@st.cache_data(show_spinner=False)
+def compute_full_forecast(
+    values: tuple[float, ...],
+    start_iso: str,
+    end_iso: str,
+    freq_code: str,
+    order: tuple[int, int, int],
+    n_periods: int,
+) -> tuple[pd.DataFrame, list[str]]:
+    """Melatih ARIMA pada seluruh data historis dan menghasilkan dataframe ramalan N langkah."""
+    idx = pd.date_range(start=pd.Timestamp(start_iso), end=pd.Timestamp(end_iso), freq=freq_code)
+    if len(idx) != len(values):
+        idx = pd.date_range(start=pd.Timestamp(start_iso), periods=len(values), freq=freq_code)
+    full_series = pd.Series(values, index=idx)
+
+    full_fit, full_warnings = fit_arima_safely(full_series, order)
+    future_fc = full_fit.get_forecast(steps=n_periods)
+    fc_mean = future_fc.predicted_mean.values
+    fc_ci = future_fc.conf_int(alpha=0.05).values
+
+    future_dates = pd.date_range(
+        start=full_series.index[-1],
+        periods=n_periods + 1,
+        freq=freq_code,
+    )[1:]
+
+    last_actual = float(full_series.iloc[-1])
+    fc_changes = [
+        ((float(val) - last_actual) / last_actual * 100.0) if last_actual != 0 else 0.0
+        for val in fc_mean
+    ]
+
+    forecast_df = pd.DataFrame(
+        {
+            "Tanggal": future_dates,
+            "Prediksi": np.round(fc_mean, 2),
+            "Batas Bawah (95%)": np.round(fc_ci[:, 0], 2),
+            "Batas Atas (95%)": np.round(fc_ci[:, 1], 2),
+            "Perubahan vs Terakhir (%)": np.round(fc_changes, 2),
+        }
+    )
+    return forecast_df, full_warnings
+
+
 # ==============================================================================
 # PEMBUAT GRAFIK PLOTLY INTERAKTIF
 # ==============================================================================
@@ -842,14 +886,36 @@ def apply_modern_red_layout(fig: go.Figure, title: str, yaxis_title: str, xaxis_
     return fig
 
 
+def add_time_range_selector(fig: go.Figure) -> go.Figure:
+    """Menambahkan tombol rentang cepat (1B, 3B, 6B, 1T, Semua) dan rangeslider pada sumbu X."""
+    fig.update_xaxes(
+        rangeslider_visible=True,
+        rangeselector=dict(
+            bgcolor="#FFF0F0",
+            activecolor=RED_PRIMARY,
+            font=dict(color="#2B0B0E"),
+            buttons=[
+                dict(count=1, label="1B", step="month", stepmode="backward"),
+                dict(count=3, label="3B", step="month", stepmode="backward"),
+                dict(count=6, label="6B", step="month", stepmode="backward"),
+                dict(count=1, label="1T", step="year", stepmode="backward"),
+                dict(step="all", label="Semua"),
+            ],
+        ),
+    )
+    return fig
+
+
 def build_exploration_chart(
     display_df: pd.DataFrame,
     target_col: str,
     show_ma: bool,
     ma_window: int,
     ma_label: str,
+    forecast_df: pd.DataFrame | None = None,
+    order: tuple[int, int, int] | None = None,
 ) -> go.Figure:
-    """Membuat grafik deret waktu interaktif untuk Tab Eksplorasi Data."""
+    """Membuat grafik deret waktu interaktif (plus opsi overlay proyeksi ke depan) untuk Tab Eksplorasi Data."""
     fig = go.Figure()
 
     fig.add_trace(
@@ -892,21 +958,40 @@ def build_exploration_chart(
                 )
             )
 
-    fig = apply_modern_red_layout(fig, f"Grafik Deret Waktu Historis — {target_col}", target_col)
-    fig.update_xaxes(
-        rangeslider_visible=True,
-        rangeselector=dict(
-            bgcolor="#FFF0F0",
-            activecolor=RED_PRIMARY,
-            buttons=[
-                dict(count=1, label="1B", step="month", stepmode="backward"),
-                dict(count=3, label="3B", step="month", stepmode="backward"),
-                dict(count=6, label="6B", step="month", stepmode="backward"),
-                dict(count=1, label="1T", step="year", stepmode="backward"),
-                dict(step="all", label="Semua"),
-            ],
-        ),
-    )
+    if forecast_df is not None and not forecast_df.empty:
+        last_x = display_df["Tanggal"].iloc[-1]
+        last_y = float(display_df[target_col].iloc[-1])
+        fc_x = [last_x] + list(forecast_df["Tanggal"])
+        fc_y = [last_y] + list(forecast_df["Prediksi"])
+        ci_x = list(forecast_df["Tanggal"]) + list(forecast_df["Tanggal"][::-1])
+        ci_y = list(forecast_df["Batas Atas (95%)"]) + list(forecast_df["Batas Bawah (95%)"][::-1])
+
+        fig.add_trace(
+            go.Scatter(
+                x=ci_x,
+                y=ci_y,
+                fill="toself",
+                fillcolor="rgba(229, 57, 53, 0.16)",
+                line=dict(color="rgba(255,255,255,0)"),
+                hoverinfo="skip",
+                name="Confidence Interval 95%",
+            )
+        )
+        fig.add_trace(
+            go.Scatter(
+                x=fc_x,
+                y=fc_y,
+                mode="lines+markers",
+                name=f"Peramalan ARIMA{order}" if order else "Peramalan ke Depan",
+                line=dict(color="#DC2626", width=2.8, dash="dot"),
+                marker=dict(size=6, color="#FFFFFF", line=dict(color="#DC2626", width=2)),
+            )
+        )
+        fig.add_vline(x=last_x, line_width=1.3, line_dash="dash", line_color=CRIMSON_MAIN)
+
+    title_suffix = f" & Proyeksi {len(forecast_df)} Langkah ke Depan" if forecast_df is not None and not forecast_df.empty else ""
+    fig = apply_modern_red_layout(fig, f"Grafik Deret Waktu Historis{title_suffix} — {target_col}", target_col)
+    fig = add_time_range_selector(fig)
     fig.update_layout(height=470)
     return fig
 
@@ -1073,6 +1158,7 @@ def build_forecast_chart(
         f"Hasil Peramalan {len(forecast_df)} {unit_label} ke Depan — ARIMA{order}",
         target_col,
     )
+    fig = add_time_range_selector(fig)
     fig.update_layout(height=480)
     return fig
 
@@ -1380,6 +1466,24 @@ def main() -> None:
     else:
         selected_order = manual_order
 
+    unit_label = FREQ_MAP[freq_label]["label"]
+
+    # Hitung peramalan masa depan sekali agar dapat dipakai di Tab 1 & Tab 4 tanpa duplikasi
+    forecast_df: pd.DataFrame | None = None
+    full_warnings: list[str] = []
+    forecast_err: str | None = None
+    try:
+        forecast_df, full_warnings = compute_full_forecast(
+            values=tuple(float(x) for x in ts_clean.values),
+            start_iso=ts_clean.index[0].isoformat(),
+            end_iso=ts_clean.index[-1].isoformat(),
+            freq_code=prep_info["freq_code"],
+            order=selected_order,
+            n_periods=n_periods,
+        )
+    except Exception as err:
+        forecast_err = str(err)
+
     # --------------------------------------------------------------------------
     # HEADER BANNER GRADASI MERAH
     # --------------------------------------------------------------------------
@@ -1491,11 +1595,13 @@ def main() -> None:
 
         st.markdown("<br>", unsafe_allow_html=True)
 
-        ctrl_col1, ctrl_col2 = st.columns([3, 1])
+        ctrl_col1, ctrl_col2, ctrl_col3 = st.columns([2.2, 1, 1.1])
         with ctrl_col1:
-            st.markdown('<div class="section-title">📈 Visualisasi Deret Waktu Interaktif</div>', unsafe_allow_html=True)
+            st.markdown('<div class="section-title">📈 Visualisasi Deret Waktu &amp; Proyeksi</div>', unsafe_allow_html=True)
         with ctrl_col2:
             show_ma = st.checkbox(f"Tampilkan {FREQ_MAP[freq_label]['rolling_label']}", value=True)
+        with ctrl_col3:
+            show_fc_overlay = st.checkbox(f"Tampilkan Ramalan {n_periods} {unit_label}", value=True)
 
         fig_explore = build_exploration_chart(
             display_df=display_df,
@@ -1503,8 +1609,31 @@ def main() -> None:
             show_ma=show_ma,
             ma_window=int(FREQ_MAP[freq_label]["rolling_win"]),
             ma_label=FREQ_MAP[freq_label]["rolling_label"],
+            forecast_df=forecast_df if show_fc_overlay else None,
+            order=selected_order,
         )
         st.plotly_chart(fig_explore, use_container_width=True)
+
+        if forecast_df is not None and not forecast_df.empty:
+            st.markdown(
+                f'<div class="section-title">🔮 Grafik Peramalan {n_periods} {unit_label} ke Depan</div>',
+                unsafe_allow_html=True,
+            )
+            st.caption(
+                f"Menampilkan proyeksi khusus {n_periods} {unit_label.lower()} ke depan. "
+                "Untuk melihat metrik akurasi buka tab **Evaluasi Model**, dan untuk tabel rincian + unduh CSV buka tab **Hasil Peramalan**."
+            )
+            fig_explore_fc = build_forecast_detail_chart(
+                forecast_df=forecast_df,
+                last_actual=last_val,
+                target_col=target_col,
+                order=selected_order,
+                unit_label=unit_label,
+            )
+            fig_explore_fc.update_layout(height=360)
+            st.plotly_chart(fig_explore_fc, use_container_width=True)
+        elif forecast_err:
+            st.warning(f"⚠️ Pratinjau grafik peramalan tidak dapat ditampilkan: {forecast_err}")
 
         col_preview, col_stats = st.columns([1.35, 1])
         with col_preview:
@@ -1770,20 +1899,15 @@ def main() -> None:
     # ==========================================================================
     with tab4:
         st.markdown(
-            f'<div class="section-title">🚀 Peramalan {n_periods} {FREQ_MAP[freq_label]["label"]} ke Depan — ARIMA{selected_order}</div>',
+            f'<div class="section-title">🚀 Peramalan {n_periods} {unit_label} ke Depan — ARIMA{selected_order}</div>',
             unsafe_allow_html=True,
         )
         st.caption(
             "Model dilatih ulang menggunakan seluruh data historis (Latih + Uji) agar proyeksi masa depan menangkap pola paling mutakhir."
         )
 
-        try:
-            full_fit, full_warnings = fit_arima_safely(ts_clean, selected_order)
-            future_fc = full_fit.get_forecast(steps=n_periods)
-            fc_mean = future_fc.predicted_mean.values
-            fc_ci = future_fc.conf_int(alpha=0.05).values
-        except Exception as err:
-            st.error(f"❌ **Gagal Menghasilkan Peramalan Masa Depan:** {err}")
+        if forecast_err or forecast_df is None:
+            st.error(f"❌ **Gagal Menghasilkan Peramalan Masa Depan:** {forecast_err}")
             st.stop()
 
         if full_warnings:
@@ -1792,24 +1916,8 @@ def main() -> None:
                 "Anda dapat mencoba kombinasi (p, d, q) lain atau mengaktifkan Auto-ARIMA."
             )
 
-        future_dates = pd.date_range(
-            start=ts_clean.index[-1],
-            periods=n_periods + 1,
-            freq=prep_info["freq_code"],
-        )[1:]
-
+        future_dates = pd.DatetimeIndex(forecast_df["Tanggal"])
         last_actual = float(ts_clean.iloc[-1])
-        fc_changes = [((float(val) - last_actual) / last_actual * 100.0) if last_actual != 0 else 0.0 for val in fc_mean]
-
-        forecast_df = pd.DataFrame(
-            {
-                "Tanggal": future_dates,
-                "Prediksi": np.round(fc_mean, 2),
-                "Batas Bawah (95%)": np.round(fc_ci[:, 0], 2),
-                "Batas Atas (95%)": np.round(fc_ci[:, 1], 2),
-                "Perubahan vs Terakhir (%)": np.round(fc_changes, 2),
-            }
-        )
 
         # KPI Ringkasan Peramalan
         next_pred = float(forecast_df["Prediksi"].iloc[0])
@@ -1818,8 +1926,6 @@ def main() -> None:
         max_pred = float(forecast_df["Prediksi"].max())
         end_pred = float(forecast_df["Prediksi"].iloc[-1])
         horizon_diff_pct = ((end_pred - last_actual) / last_actual * 100.0) if last_actual != 0 else 0.0
-
-        unit_label = FREQ_MAP[freq_label]["label"]
 
         f1, f2, f3, f4 = st.columns(4)
         with f1:
