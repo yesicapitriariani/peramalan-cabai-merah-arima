@@ -1637,51 +1637,104 @@ def main() -> None:
 
         col_preview, col_stats = st.columns([1.35, 1])
         with col_preview:
-            st.markdown('<div class="section-title">📋 Pratinjau Data</div>', unsafe_allow_html=True)
+            st.markdown('<div class="section-title">📋 Pratinjau Data &amp; Hasil Peramalan</div>', unsafe_allow_html=True)
+            has_fc = forecast_df is not None and not forecast_df.empty
+            preview_options = (
+                [f"Terbaru + Ramalan {n_periods} {unit_label}", "10 Data Terbaru", "10 Data Awal", "Semua Data + Ramalan"]
+                if has_fc
+                else ["10 Data Terbaru", "10 Data Awal", "Semua Data"]
+            )
             preview_mode = st.radio(
                 "Tampilan Baris",
-                options=["10 Data Terbaru", "10 Data Awal", "Semua Data"],
+                options=preview_options,
                 horizontal=True,
                 label_visibility="collapsed",
             )
-            df_show = display_df.copy()
-            df_show["Tanggal"] = pd.to_datetime(df_show["Tanggal"]).dt.strftime("%Y-%m-%d")
-            if preview_mode == "10 Data Terbaru":
-                st.dataframe(df_show.tail(10).iloc[::-1], use_container_width=True, height=340)
-            elif preview_mode == "10 Data Awal":
-                st.dataframe(df_show.head(10), use_container_width=True, height=340)
+
+            df_hist_view = display_df.copy()
+            df_hist_view["Tanggal"] = pd.to_datetime(df_hist_view["Tanggal"]).dt.strftime("%Y-%m-%d")
+            if "Status" not in df_hist_view.columns:
+                df_hist_view["Status"] = "Asli"
+
+            if has_fc:
+                fc_rows = pd.DataFrame(
+                    {
+                        "Tanggal": pd.to_datetime(forecast_df["Tanggal"]).dt.strftime("%Y-%m-%d"),
+                        target_col: forecast_df["Prediksi"].values,
+                        "Status": [f"Prediksi ARIMA{selected_order}"] * len(forecast_df),
+                        "Batas Bawah (95%)": forecast_df["Batas Bawah (95%)"].values,
+                        "Batas Atas (95%)": forecast_df["Batas Atas (95%)"].values,
+                    }
+                )
+                hist_for_join = df_hist_view[["Tanggal", target_col, "Status"]].copy()
+                hist_for_join["Batas Bawah (95%)"] = np.nan
+                hist_for_join["Batas Atas (95%)"] = np.nan
+                df_combined = pd.concat([hist_for_join, fc_rows], ignore_index=True)
+
+                if preview_mode.startswith("Terbaru + Ramalan"):
+                    recent_hist = hist_for_join.tail(5)
+                    df_display = pd.concat([recent_hist, fc_rows], ignore_index=True)
+                    st.dataframe(df_display, use_container_width=True, hide_index=True, height=340)
+                elif preview_mode == "10 Data Terbaru":
+                    st.dataframe(df_hist_view.tail(10).iloc[::-1], use_container_width=True, hide_index=True, height=340)
+                elif preview_mode == "10 Data Awal":
+                    st.dataframe(df_hist_view.head(10), use_container_width=True, hide_index=True, height=340)
+                else:
+                    st.dataframe(df_combined, use_container_width=True, hide_index=True, height=340)
             else:
-                st.dataframe(df_show, use_container_width=True, height=340)
+                if preview_mode == "10 Data Terbaru":
+                    st.dataframe(df_hist_view.tail(10).iloc[::-1], use_container_width=True, hide_index=True, height=340)
+                elif preview_mode == "10 Data Awal":
+                    st.dataframe(df_hist_view.head(10), use_container_width=True, hide_index=True, height=340)
+                else:
+                    st.dataframe(df_hist_view, use_container_width=True, hide_index=True, height=340)
 
         with col_stats:
-            st.markdown('<div class="section-title">📊 Statistik Deskriptif</div>', unsafe_allow_html=True)
+            st.markdown('<div class="section-title">📊 Statistik Deskriptif (Historis vs Proyeksi)</div>', unsafe_allow_html=True)
             desc = ts_clean.describe()
-            stats_df = pd.DataFrame(
-                {
-                    "Metrik": [
-                        "Jumlah Data (Count)",
-                        "Rata-rata (Mean)",
-                        "Simpangan Baku (Std)",
-                        "Minimum",
-                        "Kuartil 1 (25%)",
-                        "Median (50%)",
-                        "Kuartil 3 (75%)",
-                        "Maksimum",
-                        "Skewness (Kemencengan)",
-                    ],
-                    "Nilai": [
-                        format_id_number(desc["count"], 0),
-                        format_id_number(desc["mean"], 2),
-                        format_id_number(desc["std"], 2),
-                        format_id_number(desc["min"], 2),
-                        format_id_number(desc["25%"], 2),
-                        format_id_number(desc["50%"], 2),
-                        format_id_number(desc["75%"], 2),
-                        format_id_number(desc["max"], 2),
-                        f"{float(ts_clean.skew()):.3f}",
-                    ],
-                }
-            )
+            hist_col_vals = [
+                format_id_number(desc["count"], 0),
+                format_id_number(desc["mean"], 2),
+                format_id_number(desc["std"], 2),
+                format_id_number(desc["min"], 2),
+                format_id_number(desc["25%"], 2),
+                format_id_number(desc["50%"], 2),
+                format_id_number(desc["75%"], 2),
+                format_id_number(desc["max"], 2),
+                f"{float(ts_clean.skew()):.3f}",
+            ]
+            stats_dict: dict[str, list[str]] = {
+                "Metrik": [
+                    "Jumlah Data (Count)",
+                    "Rata-rata (Mean)",
+                    "Simpangan Baku (Std)",
+                    "Minimum",
+                    "Kuartil 1 (25%)",
+                    "Median (50%)",
+                    "Kuartil 3 (75%)",
+                    "Maksimum",
+                    "Skewness (Kemencengan)",
+                ],
+                f"Historis ({len(ts_clean)} {unit_label})": hist_col_vals,
+            }
+
+            if forecast_df is not None and not forecast_df.empty:
+                fc_series = pd.Series(forecast_df["Prediksi"].values)
+                fc_desc = fc_series.describe()
+                fc_skew = f"{float(fc_series.skew()):.3f}" if len(fc_series) >= 3 else "-"
+                stats_dict[f"Proyeksi ({n_periods} {unit_label})"] = [
+                    format_id_number(fc_desc["count"], 0),
+                    format_id_number(fc_desc["mean"], 2),
+                    format_id_number(fc_desc["std"], 2) if np.isfinite(fc_desc["std"]) else "0,00",
+                    format_id_number(fc_desc["min"], 2),
+                    format_id_number(fc_desc["25%"], 2),
+                    format_id_number(fc_desc["50%"], 2),
+                    format_id_number(fc_desc["75%"], 2),
+                    format_id_number(fc_desc["max"], 2),
+                    fc_skew,
+                ]
+
+            stats_df = pd.DataFrame(stats_dict)
             st.dataframe(stats_df, use_container_width=True, hide_index=True, height=340)
 
     # ==========================================================================
