@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-import io
+import io 
 import warnings
 from pathlib import Path
 from typing import Any
