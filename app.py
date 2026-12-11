@@ -11,8 +11,10 @@ import numpy as np
 import pandas as pd
 import plotly.graph_objects as go
 import streamlit as st
+from plotly.subplots import make_subplots
 from sklearn.metrics import mean_absolute_error, mean_squared_error
 from statsmodels.tsa.arima.model import ARIMA
+from statsmodels.tsa.seasonal import seasonal_decompose
 from statsmodels.tsa.stattools import acf, adfuller, pacf
 
 # ==============================================================================
@@ -821,8 +823,8 @@ def compute_full_forecast(
     freq_code: str,
     order: tuple[int, int, int],
     n_periods: int,
-) -> tuple[pd.DataFrame, list[str]]:
-    """Melatih ARIMA pada seluruh data historis dan menghasilkan dataframe ramalan N langkah."""
+) -> tuple[pd.DataFrame, list[str], dict[str, object]]:
+    """Melatih ARIMA pada seluruh data historis dan menghasilkan dataframe ramalan N langkah serta metadata model."""
     idx = pd.date_range(start=pd.Timestamp(start_iso), end=pd.Timestamp(end_iso), freq=freq_code)
     if len(idx) != len(values):
         idx = pd.date_range(start=pd.Timestamp(start_iso), periods=len(values), freq=freq_code)
@@ -854,7 +856,96 @@ def compute_full_forecast(
             "Perubahan vs Terakhir (%)": np.round(fc_changes, 2),
         }
     )
-    return forecast_df, full_warnings
+
+    params_df = pd.DataFrame(
+        {
+            "Parameter": list(full_fit.param_names),
+            "Nilai Estimasi": [round(float(v), 6) for v in full_fit.params],
+            "Std. Error": [round(float(v), 6) if np.isfinite(v) else np.nan for v in full_fit.bse],
+            "p-value": [round(float(v), 6) if np.isfinite(v) else np.nan for v in full_fit.pvalues],
+        }
+    )
+    full_meta: dict[str, object] = {
+        "aic": float(full_fit.aic),
+        "bic": float(full_fit.bic),
+        "ar1": float(full_fit.arparams[0]) if len(full_fit.arparams) > 0 else 0.0,
+        "ma1": float(full_fit.maparams[0]) if len(full_fit.maparams) > 0 else 0.0,
+        "params_df": params_df,
+        "summary_text": full_fit.summary().as_text(),
+    }
+    return forecast_df, full_warnings, full_meta
+
+
+@st.cache_data(show_spinner=False)
+def compute_evaluation(
+    train_values: tuple[float, ...],
+    train_dates_iso: tuple[str, ...],
+    test_values: tuple[float, ...],
+    test_dates_iso: tuple[str, ...],
+    order: tuple[int, int, int],
+) -> dict[str, object]:
+    """Melatih model pada data latih, mengevaluasi pada data uji, dan mengembalikan hasil terstruktur."""
+    train_s = pd.Series(train_values, index=pd.to_datetime(list(train_dates_iso)))
+    test_s = pd.Series(test_values, index=pd.to_datetime(list(test_dates_iso)))
+
+    train_fit, train_warnings = fit_arima_safely(train_s, order)
+    fc_test = train_fit.get_forecast(steps=len(test_s))
+    pred_mean = pd.Series(fc_test.predicted_mean.values, index=test_s.index)
+    pred_ci = pd.DataFrame(
+        fc_test.conf_int(alpha=0.05).values,
+        index=test_s.index,
+        columns=["lower", "upper"],
+    )
+    metrics = compute_metrics(test_s.values, pred_mean.values)
+    params_df = pd.DataFrame(
+        {
+            "Parameter": list(train_fit.param_names),
+            "Nilai Estimasi": [round(float(v), 6) for v in train_fit.params],
+            "Std. Error": [round(float(v), 6) if np.isfinite(v) else np.nan for v in train_fit.bse],
+            "p-value": [round(float(v), 6) if np.isfinite(v) else np.nan for v in train_fit.pvalues],
+        }
+    )
+    return {
+        "train_warnings": train_warnings,
+        "pred_mean": pred_mean,
+        "pred_ci": pred_ci,
+        "metrics": metrics,
+        "aic": float(train_fit.aic),
+        "bic": float(train_fit.bic),
+        "ar1": float(train_fit.arparams[0]) if len(train_fit.arparams) > 0 else 0.0,
+        "ma1": float(train_fit.maparams[0]) if len(train_fit.maparams) > 0 else 0.0,
+        "params_df": params_df,
+        "summary_text": train_fit.summary().as_text(),
+    }
+
+
+@st.cache_data(show_spinner=False)
+def compute_decomposition(
+    values: tuple[float, ...],
+    dates_iso: tuple[str, ...],
+    model_type: str,
+    period: int,
+) -> dict[str, object]:
+    """Menghitung dekomposisi deret waktu (Aktual, Tren, Musiman, Residual) secara aman."""
+    series = pd.Series(values, index=pd.to_datetime(list(dates_iso)))
+    if len(series) < max(4, 2 * period):
+        raise ValueError(
+            f"Jumlah observasi ({len(series)}) belum mencukupi untuk periode musiman {period} "
+            f"(minimal dibutuhkan {2 * period} observasi)."
+        )
+    if model_type == "multiplicative" and (series <= 0).any():
+        raise ValueError(
+            "Model dekomposisi Multiplicative tidak dapat digunakan karena terdapat nilai <= 0 pada data. "
+            "Silakan pilih model Additive."
+        )
+    res = seasonal_decompose(series, model=model_type, period=period, extrapolate_trend="freq")
+    return {
+        "index": series.index,
+        "observed": res.observed,
+        "trend": res.trend,
+        "seasonal": res.seasonal,
+        "resid": res.resid,
+    }
 
 
 # ==============================================================================
@@ -1252,6 +1343,189 @@ def build_forecast_detail_chart(
     return fig
 
 
+def build_decomposition_chart(
+    decomp: dict[str, object],
+    target_col: str,
+    model_label: str,
+    period: int,
+) -> go.Figure:
+    """Membuat grafik 4 panel interaktif untuk hasil dekomposisi deret waktu."""
+    dates = decomp["index"]
+    fig = make_subplots(
+        rows=4,
+        cols=1,
+        shared_xaxes=True,
+        vertical_spacing=0.06,
+        subplot_titles=(
+            f"1. Data Aktual ({target_col})",
+            "2. Komponen Tren (Trend)",
+            f"3. Komponen Musiman (Seasonal, periode = {period})",
+            "4. Komponen Residual / Acak (Noise)",
+        ),
+    )
+
+    panels = [
+        (1, decomp["observed"], "Aktual", RED_PRIMARY),
+        (2, decomp["trend"], "Tren", CRIMSON_DARK),
+        (3, decomp["seasonal"], "Musiman", "#EF4444"),
+        (4, decomp["resid"], "Residual", "#6D4C41"),
+    ]
+    for row_idx, values, name, color in panels:
+        fig.add_trace(
+            go.Scatter(
+                x=dates,
+                y=values,
+                mode="lines",
+                name=name,
+                line=dict(color=color, width=2.1),
+                hovertemplate="%{x|%d %b %Y}<br>" + f"{name}: " + "%{y:,.2f}<extra></extra>",
+            ),
+            row=row_idx,
+            col=1,
+        )
+
+    fig.update_layout(
+        title=dict(
+            text=f"Dekomposisi Deret Waktu ({model_label}) — {target_col}",
+            font=dict(size=16, color=CRIMSON_DARK, family="Plus Jakarta Sans"),
+        ),
+        template="plotly_white",
+        height=760,
+        showlegend=False,
+        hovermode="x unified",
+        plot_bgcolor="#FFFFFF",
+        paper_bgcolor="#FFFFFF",
+        font=dict(family="Plus Jakarta Sans, sans-serif", color="#2B0B0E"),
+        margin=dict(l=22, r=22, t=72, b=24),
+    )
+    fig.update_xaxes(showgrid=True, gridcolor="#F7E6E6", linecolor="#E5CACA")
+    fig.update_yaxes(showgrid=True, gridcolor="#F7E6E6", linecolor="#E5CACA", separatethousands=True)
+    return fig
+
+
+def build_combined_export_df(
+    display_df: pd.DataFrame,
+    target_col: str,
+    forecast_df: pd.DataFrame | None,
+    order: tuple[int, int, int],
+) -> pd.DataFrame:
+    """Menggabungkan data historis bersih dan proyeksi peramalan ke dalam satu DataFrame rapi."""
+    hist_df = display_df.copy()
+    hist_df["Tanggal"] = pd.to_datetime(hist_df["Tanggal"]).dt.strftime("%Y-%m-%d")
+    if "Status" not in hist_df.columns:
+        hist_df["Status"] = "Asli"
+    hist_part = hist_df[["Tanggal", target_col, "Status"]].copy()
+    hist_part["Batas Bawah (95%)"] = np.nan
+    hist_part["Batas Atas (95%)"] = np.nan
+
+    if forecast_df is None or forecast_df.empty:
+        return hist_part
+
+    fc_part = pd.DataFrame(
+        {
+            "Tanggal": pd.to_datetime(forecast_df["Tanggal"]).dt.strftime("%Y-%m-%d"),
+            target_col: forecast_df["Prediksi"].values,
+            "Status": [f"Prediksi ARIMA{order}"] * len(forecast_df),
+            "Batas Bawah (95%)": forecast_df["Batas Bawah (95%)"].values,
+            "Batas Atas (95%)": forecast_df["Batas Atas (95%)"].values,
+        }
+    )
+    return pd.concat([hist_part, fc_part], ignore_index=True)
+
+
+def format_forecast_display_df(forecast_df: pd.DataFrame) -> pd.DataFrame:
+    """Memformat angka tabel peramalan agar mudah dibaca dalam format Indonesia."""
+    display_fc = forecast_df.copy()
+    display_fc["Tanggal"] = pd.to_datetime(display_fc["Tanggal"]).dt.strftime("%Y-%m-%d")
+    display_fc["Prediksi"] = display_fc["Prediksi"].apply(lambda x: format_id_number(x, 0))
+    display_fc["Batas Bawah (95%)"] = display_fc["Batas Bawah (95%)"].apply(lambda x: format_id_number(x, 0))
+    display_fc["Batas Atas (95%)"] = display_fc["Batas Atas (95%)"].apply(lambda x: format_id_number(x, 0))
+    display_fc["Perubahan vs Terakhir (%)"] = display_fc["Perubahan vs Terakhir (%)"].apply(
+        lambda x: f"{'+' if x > 0 else ''}{x:.2f}%"
+    )
+    return display_fc
+
+
+def build_download_excel_bytes(
+    dataset_label: str,
+    freq_label: str,
+    unit_label: str,
+    target_col: str,
+    periode_str: str,
+    n_obs: int,
+    train_ratio: int,
+    order: tuple[int, int, int],
+    full_meta: dict[str, object] | None,
+    eval_res: dict[str, object] | None,
+    test_s: pd.Series,
+    forecast_df: pd.DataFrame | None,
+    display_df: pd.DataFrame,
+) -> bytes:
+    """Menyusun file Excel (.xlsx) multi-sheet siap unduh untuk laporan ARIMA(1, 1, 1)."""
+    metrics = eval_res["metrics"] if eval_res else {"mae": np.nan, "rmse": np.nan, "mape": np.nan}
+    summary_rows = [
+        ("Dataset", dataset_label),
+        ("Model Terkunci", f"ARIMA{order}"),
+        ("Frekuensi Data", freq_label),
+        ("Kolom Target", target_col),
+        ("Periode Historis", periode_str),
+        ("Jumlah Observasi", n_obs),
+        ("Rasio Split Latih : Uji", f"{train_ratio}% : {100 - train_ratio}%"),
+        ("MAE (Data Uji)", round(float(metrics["mae"]), 2) if np.isfinite(metrics["mae"]) else "-"),
+        ("RMSE (Data Uji)", round(float(metrics["rmse"]), 2) if np.isfinite(metrics["rmse"]) else "-"),
+        ("MAPE (Data Uji %)", round(float(metrics["mape"]), 2) if np.isfinite(metrics["mape"]) else "-"),
+        ("AIC (Model Penuh)", round(float(full_meta["aic"]), 2) if full_meta else "-"),
+        ("BIC (Model Penuh)", round(float(full_meta["bic"]), 2) if full_meta else "-"),
+        ("Koefisien AR(1) / phi_1", round(float(full_meta["ar1"]), 6) if full_meta else "-"),
+        ("Koefisien MA(1) / theta_1", round(float(full_meta["ma1"]), 6) if full_meta else "-"),
+    ]
+    ringkasan_df = pd.DataFrame(summary_rows, columns=["Keterangan", "Nilai"])
+
+    fc_sheet_df = pd.DataFrame()
+    if forecast_df is not None and not forecast_df.empty:
+        fc_sheet_df = forecast_df.copy()
+        fc_sheet_df["Tanggal"] = pd.to_datetime(fc_sheet_df["Tanggal"]).dt.strftime("%Y-%m-%d")
+
+    eval_sheet_df = pd.DataFrame()
+    if eval_res is not None:
+        pred_mean = eval_res["pred_mean"]
+        pred_ci = eval_res["pred_ci"]
+        actual_vals = test_s.values
+        pred_vals = pred_mean.values
+        residual_vals = actual_vals - pred_vals
+        ape_vals = np.where(actual_vals != 0, np.abs(residual_vals / actual_vals) * 100.0, np.nan)
+        eval_sheet_df = pd.DataFrame(
+            {
+                "Tanggal": test_s.index.strftime("%Y-%m-%d"),
+                f"Aktual Uji ({target_col})": np.round(actual_vals, 2),
+                f"Prediksi ARIMA{order}": np.round(pred_vals, 2),
+                "Batas Bawah (95%)": np.round(pred_ci["lower"].values, 2),
+                "Batas Atas (95%)": np.round(pred_ci["upper"].values, 2),
+                "Residual": np.round(residual_vals, 2),
+                "APE (%)": np.round(ape_vals, 2),
+            }
+        )
+
+    hist_sheet_df = display_df.copy()
+    hist_sheet_df["Tanggal"] = pd.to_datetime(hist_sheet_df["Tanggal"]).dt.strftime("%Y-%m-%d")
+
+    buf = io.BytesIO()
+    with pd.ExcelWriter(buf, engine="openpyxl") as writer:
+        ringkasan_df.to_excel(writer, sheet_name="Ringkasan_Model", index=False)
+        if not fc_sheet_df.empty:
+            fc_sheet_df.to_excel(writer, sheet_name=f"Ramalan_{unit_label}", index=False)
+        if not eval_sheet_df.empty:
+            eval_sheet_df.to_excel(writer, sheet_name="Evaluasi_Uji", index=False)
+        hist_sheet_df.to_excel(writer, sheet_name="Data_Historis", index=False)
+
+        for ws in writer.book.worksheets:
+            for col in ws.columns:
+                max_len = max((len(str(cell.value)) for cell in col if cell.value is not None), default=10)
+                ws.column_dimensions[col[0].column_letter].width = min(max_len + 4, 38)
+    buf.seek(0)
+    return buf.getvalue()
+
+
 # ==============================================================================
 # APLIKASI UTAMA
 # ==============================================================================
@@ -1262,6 +1536,22 @@ def main() -> None:
     # SIDEBAR KONTROL
     # --------------------------------------------------------------------------
     with st.sidebar:
+        st.markdown("### 🧭 Navigasi")
+        nav_page = st.radio(
+            "Navigasi",
+            options=[
+                "Beranda",
+                "Data",
+                "Eksplorasi",
+                "Dekomposisi",
+                "Evaluasi",
+                "Peramalan",
+                "Unduh",
+            ],
+            index=0,
+            label_visibility="collapsed",
+        )
+        st.markdown("---")
         st.markdown("## ⚙️ Panel Kontrol ARIMA")
         st.caption("Unggah data bisnis Anda atau gunakan dataset cabai merah bawaan.")
 
@@ -1369,32 +1659,16 @@ def main() -> None:
 
         st.markdown("---")
         st.markdown("### 🧠 Konfigurasi Model ARIMA")
+        st.info("🔒 **Model Dikunci: ARIMA(1, 1, 1)** — Parameter `p=1`, `d=1`, `q=1` ditetapkan tetap dan tidak dapat diubah.")
 
-        arima_mode = st.radio(
-            "Metode Pemilihan Parameter",
-            options=["Auto-ARIMA (Otomatis Berbasis AIC)", "Manual (p, d, q)"],
-            index=0,
-        )
-
-        if arima_mode == "Manual (p, d, q)":
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                p_val = st.number_input("p (AR)", min_value=0, max_value=7, value=1, step=1)
-            with c2:
-                d_val = st.number_input("d (Diff)", min_value=0, max_value=2, value=1, step=1)
-            with c3:
-                q_val = st.number_input("q (MA)", min_value=0, max_value=7, value=1, step=1)
-            manual_order = (int(p_val), int(d_val), int(q_val))
-            max_p, max_d, max_q = 2, 2, 2
-        else:
-            c1, c2, c3 = st.columns(3)
-            with c1:
-                max_p = int(st.number_input("Maks p", min_value=1, max_value=5, value=2, step=1))
-            with c2:
-                max_d = int(st.number_input("Maks d", min_value=0, max_value=2, value=2, step=1))
-            with c3:
-                max_q = int(st.number_input("Maks q", min_value=1, max_value=5, value=2, step=1))
-            manual_order = (1, 1, 1)
+        c1, c2, c3 = st.columns(3)
+        with c1:
+            st.number_input("p (AR)", min_value=1, max_value=1, value=1, step=1, disabled=True)
+        with c2:
+            st.number_input("d (Diff)", min_value=1, max_value=1, value=1, step=1, disabled=True)
+        with c3:
+            st.number_input("q (MA)", min_value=1, max_value=1, value=1, step=1, disabled=True)
+        selected_order = (1, 1, 1)
 
         st.markdown("---")
         st.markdown("### 📐 Evaluasi & Horizon Ramalan")
@@ -1449,31 +1723,17 @@ def main() -> None:
     train_s = ts_clean.iloc[:split_idx]
     test_s = ts_clean.iloc[split_idx:]
 
-    # Tentukan order ARIMA (Manual atau Auto-ARIMA)
-    auto_candidates_df: pd.DataFrame | None = None
-    if arima_mode == "Auto-ARIMA (Otomatis Berbasis AIC)":
-        with st.spinner("🔍 Mencari kombinasi parameter ARIMA (p, d, q) terbaik berdasarkan AIC..."):
-            try:
-                selected_order, auto_candidates_df = auto_arima_search(
-                    tuple(float(x) for x in train_s.values),
-                    max_p=max_p,
-                    max_d=max_d,
-                    max_q=max_q,
-                )
-            except Exception as err:
-                st.error(f"❌ **Auto-ARIMA Gagal:** {err}")
-                st.stop()
-    else:
-        selected_order = manual_order
-
+    # Model ARIMA dikunci secara permanen ke (1, 1, 1)
+    selected_order = (1, 1, 1)
     unit_label = FREQ_MAP[freq_label]["label"]
 
-    # Hitung peramalan masa depan sekali agar dapat dipakai di Tab 1 & Tab 4 tanpa duplikasi
+    # Hitung peramalan masa depan & evaluasi model sekali agar dapat dipakai lintas halaman Navigasi
     forecast_df: pd.DataFrame | None = None
     full_warnings: list[str] = []
+    full_meta: dict[str, object] | None = None
     forecast_err: str | None = None
     try:
-        forecast_df, full_warnings = compute_full_forecast(
+        forecast_df, full_warnings, full_meta = compute_full_forecast(
             values=tuple(float(x) for x in ts_clean.values),
             start_iso=ts_clean.index[0].isoformat(),
             end_iso=ts_clean.index[-1].isoformat(),
@@ -1484,6 +1744,19 @@ def main() -> None:
     except Exception as err:
         forecast_err = str(err)
 
+    eval_res: dict[str, object] | None = None
+    eval_err: str | None = None
+    try:
+        eval_res = compute_evaluation(
+            train_values=tuple(float(x) for x in train_s.values),
+            train_dates_iso=tuple(ts.isoformat() for ts in train_s.index),
+            test_values=tuple(float(x) for x in test_s.values),
+            test_dates_iso=tuple(ts.isoformat() for ts in test_s.index),
+            order=selected_order,
+        )
+    except Exception as err:
+        eval_err = str(err)
+
     # --------------------------------------------------------------------------
     # HEADER BANNER GRADASI MERAH
     # --------------------------------------------------------------------------
@@ -1493,18 +1766,19 @@ def main() -> None:
     st.markdown(
         f"""
         <div class="hero-banner">
-            <div class="hero-kicker">Business Time Series Forecasting • ARIMA Analytics</div>
+            <div class="hero-kicker">Business Time Series Forecasting • ARIMA(1, 1, 1) Analytics</div>
             <h1 class="hero-title">🌶️ Peramalan Penjualan &amp; Harga Cabai Merah</h1>
             <p class="hero-subtitle">
-                Dasbor interaktif untuk eksplorasi deret waktu, uji stasioneritas (ADF), identifikasi lag (ACF/PACF),
-                evaluasi akurasi model, hingga peramalan {n_periods} {FREQ_MAP[freq_label]['label'].lower()} ke depan.
+                Dasbor interaktif model tetap <b>ARIMA(1, 1, 1)</b> untuk eksplorasi deret waktu, dekomposisi,
+                uji stasioneritas (ADF), identifikasi lag (ACF/PACF), evaluasi akurasi, hingga peramalan {n_periods} {unit_label.lower()} ke depan.
             </p>
             <div class="hero-pills">
+                <span class="hero-pill">📍 Halaman: {nav_page}</span>
                 <span class="hero-pill">📂 {dataset_label}</span>
                 <span class="hero-pill">📅 {periode_str} ({prep_info['final_obs']} Observasi)</span>
                 <span class="hero-pill">⏱️ Frekuensi: {freq_label}</span>
-                <span class="hero-pill">🤖 Model: ARIMA{selected_order}</span>
-                <span class="hero-pill">🔮 Horizon: {n_periods} {FREQ_MAP[freq_label]['label']}</span>
+                <span class="hero-pill">🔒 Model: ARIMA{selected_order}</span>
+                <span class="hero-pill">🔮 Horizon: {n_periods} {unit_label}</span>
             </div>
         </div>
         """,
@@ -1524,33 +1798,202 @@ def main() -> None:
     if notes:
         st.info("ℹ️ **Catatan Pra-pemrosesan Data:** " + "; ".join(notes) + ".")
 
-    # --------------------------------------------------------------------------
-    # TAB UTAMA
-    # --------------------------------------------------------------------------
-    tab1, tab2, tab3, tab4 = st.tabs(
-        [
-            "📊 Eksplorasi Data",
-            "🔬 Uji Stasioneritas & Identifikasi",
-            "🎯 Evaluasi Model",
-            "🚀 Hasil Peramalan",
+    mean_val = float(ts_clean.mean())
+    min_val = float(ts_clean.min())
+    max_val = float(ts_clean.max())
+    last_val = float(ts_clean.iloc[-1])
+    prev_val = float(ts_clean.iloc[-2]) if len(ts_clean) > 1 else last_val
+    pct_change = ((last_val - prev_val) / prev_val * 100.0) if prev_val != 0 else 0.0
+    min_date = ts_clean.idxmin().strftime("%d %b %Y")
+    max_date = ts_clean.idxmax().strftime("%d %b %Y")
+    last_date = ts_clean.index[-1].strftime("%d %b %Y")
+
+    # ==========================================================================
+    # HALAMAN 1: BERANDA
+    # ==========================================================================
+    if nav_page == "Beranda":
+        st.markdown('<div class="section-title">🏠 Ringkasan Eksekutif Peramalan ARIMA(1, 1, 1)</div>', unsafe_allow_html=True)
+
+        mape_val = eval_res["metrics"]["mape"] if eval_res else np.nan
+        rmse_val = eval_res["metrics"]["rmse"] if eval_res else np.nan
+        mape_str = f"{mape_val:.2f}%" if np.isfinite(mape_val) else "N/A"
+        mape_badge = (
+            ("Sangat Akurat", "down")
+            if np.isfinite(mape_val) and mape_val < 10
+            else (("Akurat", "neutral") if np.isfinite(mape_val) and mape_val < 20 else ("Perlu Cek", "up"))
+        )
+
+        next_pred = float(forecast_df["Prediksi"].iloc[0]) if (forecast_df is not None and not forecast_df.empty) else np.nan
+        next_date_str = pd.Timestamp(forecast_df["Tanggal"].iloc[0]).strftime("%d %b %Y") if (forecast_df is not None and not forecast_df.empty) else "-"
+        d1_pct = float(forecast_df["Perubahan vs Terakhir (%)"].iloc[0]) if (forecast_df is not None and not forecast_df.empty) else 0.0
+
+        b1, b2, b3, b4 = st.columns(4)
+        with b1:
+            st.markdown(
+                render_kpi_card(
+                    "Total Data Historis",
+                    format_id_number(len(ts_clean)),
+                    f"{periode_str} ({freq_label})",
+                ),
+                unsafe_allow_html=True,
+            )
+        with b2:
+            st.markdown(
+                render_kpi_card(
+                    f"Rata-rata {target_col}",
+                    format_id_number(mean_val),
+                    f"Aktual terakhir ({last_date}): {format_id_number(last_val)}",
+                ),
+                unsafe_allow_html=True,
+            )
+        with b3:
+            st.markdown(
+                render_kpi_card(
+                    f"Akurasi Uji (Split {train_ratio}:{100 - train_ratio})",
+                    mape_str,
+                    f"RMSE: {format_id_number(rmse_val, 2) if np.isfinite(rmse_val) else '-'}",
+                    badge_text=mape_badge[0] if np.isfinite(mape_val) else None,
+                    badge_type=mape_badge[1],
+                ),
+                unsafe_allow_html=True,
+            )
+        with b4:
+            st.markdown(
+                render_kpi_card(
+                    f"Prediksi {unit_label} ke-1",
+                    format_id_number(next_pred) if np.isfinite(next_pred) else "-",
+                    f"Tanggal {next_date_str}",
+                    badge_text=f"{'+' if d1_pct > 0 else ''}{d1_pct:.2f}%" if np.isfinite(next_pred) else None,
+                    badge_type="up" if d1_pct > 0 else ("down" if d1_pct < 0 else "neutral"),
+                ),
+                unsafe_allow_html=True,
+            )
+
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.markdown('<div class="section-title">🧭 Alur Kerja Metode ARIMA(1, 1, 1)</div>', unsafe_allow_html=True)
+        w1, w2, w3, w4 = st.columns(4)
+        steps_info = [
+            ("1. Data & Eksplorasi", "Pembersihan tanggal, penanganan missing value, serta statistik deskriptif deret waktu."),
+            ("2. Stasioneritas & Dekomposisi", "Differencing d = 1, uji ADF, analisis ACF/PACF, serta pemisahan Tren & Musiman."),
+            ("3. Model Tetap ARIMA(1,1,1)", "Orde p=1 (AR), d=1 (Differencing), q=1 (MA) dikunci dan diuji pada data uji."),
+            ("4. Ramalan & Ekspor", f"Proyeksi {n_periods} {unit_label.lower()} ke depan dengan interval kepercayaan 95% dan ekspor CSV/Excel."),
         ]
-    )
+        for col, (title_step, desc_step) in zip([w1, w2, w3, w4], steps_info):
+            with col:
+                st.markdown(
+                    f"""
+                    <div class="kpi-card">
+                        <div class="kpi-label">{title_step}</div>
+                        <div class="kpi-sub" style="margin-top:0.4rem; line-height:1.45;">{desc_step}</div>
+                    </div>
+                    """,
+                    unsafe_allow_html=True,
+                )
+
+        if full_meta is not None:
+            st.markdown("<br>", unsafe_allow_html=True)
+            st.info(
+                f"📐 **Persamaan Aktif ARIMA(1, 1, 1) (Data Penuh):** "
+                f"`Ŷ_t = Y_(t-1) + ({full_meta['ar1']:.6f}) × (Y_(t-1) - Y_(t-2)) + ({full_meta['ma1']:.6f}) × ε_(t-1)` "
+                f"| AIC: **{full_meta['aic']:,.2f}** • BIC: **{full_meta['bic']:,.2f}**"
+            )
+
+        if forecast_df is not None and not forecast_df.empty:
+            c_chart, c_tbl = st.columns([1.45, 1])
+            with c_chart:
+                fig_home = build_forecast_chart(
+                    history_s=ts_clean,
+                    forecast_df=forecast_df,
+                    target_col=target_col,
+                    order=selected_order,
+                    history_window=60 if len(ts_clean) > 60 else None,
+                    unit_label=unit_label,
+                )
+                fig_home.update_layout(height=410)
+                st.plotly_chart(fig_home, use_container_width=True)
+            with c_tbl:
+                st.markdown(f'<div class="section-title">🔮 Ringkasan Ramalan {n_periods} {unit_label}</div>', unsafe_allow_html=True)
+                st.dataframe(format_forecast_display_df(forecast_df), use_container_width=True, hide_index=True, height=350)
+        elif forecast_err:
+            st.warning(f"⚠️ Ringkasan peramalan belum dapat dibuat: {forecast_err}")
 
     # ==========================================================================
-    # TAB 1: EKSPLORASI DATA
+    # HALAMAN 2: DATA
     # ==========================================================================
-    with tab1:
-        mean_val = float(ts_clean.mean())
-        min_val = float(ts_clean.min())
-        max_val = float(ts_clean.max())
-        last_val = float(ts_clean.iloc[-1])
-        prev_val = float(ts_clean.iloc[-2]) if len(ts_clean) > 1 else last_val
-        pct_change = ((last_val - prev_val) / prev_val * 100.0) if prev_val != 0 else 0.0
+    elif nav_page == "Data":
+        st.markdown('<div class="section-title">🗂️ Manajemen & Pratinjau Dataset</div>', unsafe_allow_html=True)
 
-        min_date = ts_clean.idxmin().strftime("%d %b %Y")
-        max_date = ts_clean.idxmax().strftime("%d %b %Y")
-        last_date = ts_clean.index[-1].strftime("%d %b %Y")
+        d1, d2, d3, d4 = st.columns(4)
+        with d1:
+            st.markdown(render_kpi_card("Baris Mentah Awal", format_id_number(prep_info["total_raw_rows"]), f"Sumber: {dataset_label}"), unsafe_allow_html=True)
+        with d2:
+            st.markdown(render_kpi_card("Observasi Bersih", format_id_number(prep_info["final_obs"]), f"Kolom: {time_col} → {target_col}"), unsafe_allow_html=True)
+        with d3:
+            st.markdown(
+                render_kpi_card(
+                    "Tanggal Duplikat / Invalid",
+                    f"{prep_info['duplicate_dates']} / {prep_info['invalid_date_count']}",
+                    "Duplikat dirata-ratakan otomatis",
+                ),
+                unsafe_allow_html=True,
+            )
+        with d4:
+            st.markdown(
+                render_kpi_card(
+                    "Missing / Celah Ditangani",
+                    format_id_number(prep_info["total_missing_handled"]),
+                    f"Metode: {missing_strategy}",
+                ),
+                unsafe_allow_html=True,
+            )
 
+        st.markdown("<br>", unsafe_allow_html=True)
+        has_fc = forecast_df is not None and not forecast_df.empty
+        preview_options = (
+            [f"Terbaru + Ramalan {n_periods} {unit_label}", "10 Data Terbaru", "10 Data Awal", "Semua Data + Ramalan"]
+            if has_fc
+            else ["10 Data Terbaru", "10 Data Awal", "Semua Data"]
+        )
+        preview_mode = st.radio(
+            "Pilih Tampilan Baris Data",
+            options=preview_options,
+            horizontal=True,
+        )
+
+        df_hist_view = display_df.copy()
+        df_hist_view["Tanggal"] = pd.to_datetime(df_hist_view["Tanggal"]).dt.strftime("%Y-%m-%d")
+        if "Status" not in df_hist_view.columns:
+            df_hist_view["Status"] = "Asli"
+
+        df_combined = build_combined_export_df(display_df, target_col, forecast_df, selected_order)
+        if preview_mode.startswith("Terbaru + Ramalan") and has_fc:
+            hist_only = df_combined[df_combined["Status"] != f"Prediksi ARIMA{selected_order}"]
+            fc_only = df_combined[df_combined["Status"] == f"Prediksi ARIMA{selected_order}"]
+            st.dataframe(pd.concat([hist_only.tail(10), fc_only], ignore_index=True), use_container_width=True, hide_index=True, height=430)
+        elif preview_mode == "10 Data Terbaru":
+            st.dataframe(df_hist_view.tail(10).iloc[::-1], use_container_width=True, hide_index=True, height=390)
+        elif preview_mode == "10 Data Awal":
+            st.dataframe(df_hist_view.head(10), use_container_width=True, hide_index=True, height=390)
+        elif preview_mode == "Semua Data + Ramalan":
+            st.dataframe(df_combined, use_container_width=True, hide_index=True, height=460)
+        else:
+            st.dataframe(df_hist_view, use_container_width=True, hide_index=True, height=460)
+
+        with st.expander("🧾 Informasi Struktur Kolom Dataset Mentah", expanded=False):
+            schema_df = pd.DataFrame(
+                {
+                    "Nama Kolom": raw_df.columns.astype(str),
+                    "Tipe Data": [str(dt) for dt in raw_df.dtypes],
+                    "Data Terisi": [int(raw_df[c].notna().sum()) for c in raw_df.columns],
+                    "Data Kosong": [int(raw_df[c].isna().sum()) for c in raw_df.columns],
+                }
+            )
+            st.dataframe(schema_df, use_container_width=True, hide_index=True)
+
+    # ==========================================================================
+    # HALAMAN 3: EKSPLORASI
+    # ==========================================================================
+    elif nav_page == "Eksplorasi":
         k1, k2, k3, k4 = st.columns(4)
         with k1:
             st.markdown(
@@ -1614,149 +2057,65 @@ def main() -> None:
         )
         st.plotly_chart(fig_explore, use_container_width=True)
 
+        st.markdown('<div class="section-title">📊 Statistik Deskriptif (Historis vs Proyeksi)</div>', unsafe_allow_html=True)
+        desc = ts_clean.describe()
+        hist_col_vals = [
+            format_id_number(desc["count"], 0),
+            format_id_number(desc["mean"], 2),
+            format_id_number(desc["std"], 2),
+            format_id_number(desc["min"], 2),
+            format_id_number(desc["25%"], 2),
+            format_id_number(desc["50%"], 2),
+            format_id_number(desc["75%"], 2),
+            format_id_number(desc["max"], 2),
+            f"{float(ts_clean.skew()):.3f}",
+        ]
+        stats_dict: dict[str, list[str]] = {
+            "Metrik": [
+                "Jumlah Data (Count)",
+                "Rata-rata (Mean)",
+                "Simpangan Baku (Std)",
+                "Minimum",
+                "Kuartil 1 (25%)",
+                "Median (50%)",
+                "Kuartil 3 (75%)",
+                "Maksimum",
+                "Skewness (Kemencengan)",
+            ],
+            f"Historis ({len(ts_clean)} {unit_label})": hist_col_vals,
+        }
         if forecast_df is not None and not forecast_df.empty:
-            st.markdown(
-                f'<div class="section-title">🔮 Grafik Peramalan {n_periods} {unit_label} ke Depan</div>',
-                unsafe_allow_html=True,
-            )
-            st.caption(
-                f"Menampilkan proyeksi khusus {n_periods} {unit_label.lower()} ke depan. "
-                "Untuk melihat metrik akurasi buka tab **Evaluasi Model**, dan untuk tabel rincian + unduh CSV buka tab **Hasil Peramalan**."
-            )
-            fig_explore_fc = build_forecast_detail_chart(
-                forecast_df=forecast_df,
-                last_actual=last_val,
-                target_col=target_col,
-                order=selected_order,
-                unit_label=unit_label,
-            )
-            fig_explore_fc.update_layout(height=360)
-            st.plotly_chart(fig_explore_fc, use_container_width=True)
-        elif forecast_err:
-            st.warning(f"⚠️ Pratinjau grafik peramalan tidak dapat ditampilkan: {forecast_err}")
-
-        col_preview, col_stats = st.columns([1.35, 1])
-        with col_preview:
-            st.markdown('<div class="section-title">📋 Pratinjau Data &amp; Hasil Peramalan</div>', unsafe_allow_html=True)
-            has_fc = forecast_df is not None and not forecast_df.empty
-            preview_options = (
-                [f"Terbaru + Ramalan {n_periods} {unit_label}", "10 Data Terbaru", "10 Data Awal", "Semua Data + Ramalan"]
-                if has_fc
-                else ["10 Data Terbaru", "10 Data Awal", "Semua Data"]
-            )
-            preview_mode = st.radio(
-                "Tampilan Baris",
-                options=preview_options,
-                horizontal=True,
-                label_visibility="collapsed",
-            )
-
-            df_hist_view = display_df.copy()
-            df_hist_view["Tanggal"] = pd.to_datetime(df_hist_view["Tanggal"]).dt.strftime("%Y-%m-%d")
-            if "Status" not in df_hist_view.columns:
-                df_hist_view["Status"] = "Asli"
-
-            if has_fc:
-                fc_rows = pd.DataFrame(
-                    {
-                        "Tanggal": pd.to_datetime(forecast_df["Tanggal"]).dt.strftime("%Y-%m-%d"),
-                        target_col: forecast_df["Prediksi"].values,
-                        "Status": [f"Prediksi ARIMA{selected_order}"] * len(forecast_df),
-                        "Batas Bawah (95%)": forecast_df["Batas Bawah (95%)"].values,
-                        "Batas Atas (95%)": forecast_df["Batas Atas (95%)"].values,
-                    }
-                )
-                hist_for_join = df_hist_view[["Tanggal", target_col, "Status"]].copy()
-                hist_for_join["Batas Bawah (95%)"] = np.nan
-                hist_for_join["Batas Atas (95%)"] = np.nan
-                df_combined = pd.concat([hist_for_join, fc_rows], ignore_index=True)
-
-                if preview_mode.startswith("Terbaru + Ramalan"):
-                    recent_hist = hist_for_join.tail(5)
-                    df_display = pd.concat([recent_hist, fc_rows], ignore_index=True)
-                    st.dataframe(df_display, use_container_width=True, hide_index=True, height=340)
-                elif preview_mode == "10 Data Terbaru":
-                    st.dataframe(df_hist_view.tail(10).iloc[::-1], use_container_width=True, hide_index=True, height=340)
-                elif preview_mode == "10 Data Awal":
-                    st.dataframe(df_hist_view.head(10), use_container_width=True, hide_index=True, height=340)
-                else:
-                    st.dataframe(df_combined, use_container_width=True, hide_index=True, height=340)
-            else:
-                if preview_mode == "10 Data Terbaru":
-                    st.dataframe(df_hist_view.tail(10).iloc[::-1], use_container_width=True, hide_index=True, height=340)
-                elif preview_mode == "10 Data Awal":
-                    st.dataframe(df_hist_view.head(10), use_container_width=True, hide_index=True, height=340)
-                else:
-                    st.dataframe(df_hist_view, use_container_width=True, hide_index=True, height=340)
-
-        with col_stats:
-            st.markdown('<div class="section-title">📊 Statistik Deskriptif (Historis vs Proyeksi)</div>', unsafe_allow_html=True)
-            desc = ts_clean.describe()
-            hist_col_vals = [
-                format_id_number(desc["count"], 0),
-                format_id_number(desc["mean"], 2),
-                format_id_number(desc["std"], 2),
-                format_id_number(desc["min"], 2),
-                format_id_number(desc["25%"], 2),
-                format_id_number(desc["50%"], 2),
-                format_id_number(desc["75%"], 2),
-                format_id_number(desc["max"], 2),
-                f"{float(ts_clean.skew()):.3f}",
+            fc_series = pd.Series(forecast_df["Prediksi"].values)
+            fc_desc = fc_series.describe()
+            fc_skew = f"{float(fc_series.skew()):.3f}" if len(fc_series) >= 3 else "-"
+            stats_dict[f"Proyeksi ({n_periods} {unit_label})"] = [
+                format_id_number(fc_desc["count"], 0),
+                format_id_number(fc_desc["mean"], 2),
+                format_id_number(fc_desc["std"], 2) if np.isfinite(fc_desc["std"]) else "0,00",
+                format_id_number(fc_desc["min"], 2),
+                format_id_number(fc_desc["25%"], 2),
+                format_id_number(fc_desc["50%"], 2),
+                format_id_number(fc_desc["75%"], 2),
+                format_id_number(fc_desc["max"], 2),
+                fc_skew,
             ]
-            stats_dict: dict[str, list[str]] = {
-                "Metrik": [
-                    "Jumlah Data (Count)",
-                    "Rata-rata (Mean)",
-                    "Simpangan Baku (Std)",
-                    "Minimum",
-                    "Kuartil 1 (25%)",
-                    "Median (50%)",
-                    "Kuartil 3 (75%)",
-                    "Maksimum",
-                    "Skewness (Kemencengan)",
-                ],
-                f"Historis ({len(ts_clean)} {unit_label})": hist_col_vals,
-            }
+        st.dataframe(pd.DataFrame(stats_dict), use_container_width=True, hide_index=True)
 
-            if forecast_df is not None and not forecast_df.empty:
-                fc_series = pd.Series(forecast_df["Prediksi"].values)
-                fc_desc = fc_series.describe()
-                fc_skew = f"{float(fc_series.skew()):.3f}" if len(fc_series) >= 3 else "-"
-                stats_dict[f"Proyeksi ({n_periods} {unit_label})"] = [
-                    format_id_number(fc_desc["count"], 0),
-                    format_id_number(fc_desc["mean"], 2),
-                    format_id_number(fc_desc["std"], 2) if np.isfinite(fc_desc["std"]) else "0,00",
-                    format_id_number(fc_desc["min"], 2),
-                    format_id_number(fc_desc["25%"], 2),
-                    format_id_number(fc_desc["50%"], 2),
-                    format_id_number(fc_desc["75%"], 2),
-                    format_id_number(fc_desc["max"], 2),
-                    fc_skew,
-                ]
-
-            stats_df = pd.DataFrame(stats_dict)
-            st.dataframe(stats_df, use_container_width=True, hide_index=True, height=340)
-
-    # ==========================================================================
-    # TAB 2: UJI STASIONERITAS & IDENTIFIKASI
-    # ==========================================================================
-    with tab2:
+        st.markdown("---")
         st.markdown(
-            '<div class="section-title">🧪 Uji Augmented Dickey-Fuller (ADF Test) pada Tingkat Differencing d = 0, 1, 2</div>',
+            '<div class="section-title">🧪 Uji Stasioneritas Augmented Dickey-Fuller (ADF Test) &amp; Identifikasi Lag</div>',
             unsafe_allow_html=True,
         )
         st.caption(
-            "Deret waktu dikatakan stasioner apabila p-value ≤ 0,05 (menolak H₀ bahwa data memiliki unit root / tidak stasioner)."
+            "Deret waktu stasioner apabila p-value ≤ 0,05. Model aplikasi dikunci pada **ARIMA(1, 1, 1)** (`d = 1`)."
         )
 
         adf_results = run_adf_suite(tuple(float(x) for x in ts_clean.values))
-
         adf_cols = st.columns(3)
         recommended_d = None
         for idx, res in enumerate(adf_results):
             if res["stationary"] and recommended_d is None:
                 recommended_d = res["d"]
-
             with adf_cols[idx]:
                 status_badge = (
                     '<span class="status-stasioner">✓ Stasioner</span>'
@@ -1766,7 +2125,6 @@ def main() -> None:
                 p_str = f"{res['p_value']:.5f}" if np.isfinite(res["p_value"]) else "-"
                 stat_str = f"{res['adf_stat']:.4f}" if np.isfinite(res["adf_stat"]) else "-"
                 c5_str = f"{res['crit_5']:.4f}" if np.isfinite(res["crit_5"]) else "-"
-
                 st.markdown(
                     f"""
                     <div class="kpi-card">
@@ -1783,16 +2141,10 @@ def main() -> None:
                 )
 
         st.markdown("<br>", unsafe_allow_html=True)
-
         if recommended_d is not None:
             st.success(
-                f"💡 **Rekomendasi Otomatis Uji ADF:** Data mencapai kondisi stasioner paling awal pada tingkat "
-                f"**differencing `d = {recommended_d}`**. Disarankan menggunakan `d = {recommended_d}` pada model ARIMA."
-            )
-        else:
-            st.warning(
-                "⚠️ Data belum menunjukkan stasioneritas signifikan (p-value ≤ 0,05) hingga `d = 2`. "
-                "Pertimbangkan menggunakan `d = 1` atau `d = 2` dan aktifkan Auto-ARIMA."
+                f"💡 **Hasil Uji ADF:** Data mencapai stasioneritas pada tingkat differencing **`d = {recommended_d}`** "
+                f"(selaras dengan model terkunci **ARIMA(1, 1, 1)**)."
             )
 
         adf_table = pd.DataFrame(
@@ -1811,9 +2163,7 @@ def main() -> None:
         )
         st.dataframe(adf_table, use_container_width=True, hide_index=True)
 
-        st.markdown("---")
-        st.markdown('<div class="section-title">📉 Identifikasi Orde p & q melalui Grafik ACF dan PACF</div>', unsafe_allow_html=True)
-
+        st.markdown('<div class="section-title">📉 Grafik ACF dan PACF</div>', unsafe_allow_html=True)
         diag_d_default = recommended_d if recommended_d is not None else 1
         diag_d = st.radio(
             "Pilih Tingkat Differencing (d) untuk Plot ACF & PACF",
@@ -1821,65 +2171,131 @@ def main() -> None:
             index=diag_d_default,
             horizontal=True,
         )
-
         try:
             corr_res = compute_acf_pacf(tuple(float(x) for x in ts_clean.values), d=int(diag_d), max_lags=30)
             c_acf, c_pacf = st.columns(2)
             with c_acf:
                 st.plotly_chart(
-                    build_acf_pacf_figure(
-                        corr_res["acf"],
-                        corr_res["conf"],
-                        f"Autocorrelation Function (ACF) — d = {diag_d}",
-                        RED_PRIMARY,
-                    ),
+                    build_acf_pacf_figure(corr_res["acf"], corr_res["conf"], f"Autocorrelation Function (ACF) — d = {diag_d}", RED_PRIMARY),
                     use_container_width=True,
                 )
             with c_pacf:
                 st.plotly_chart(
-                    build_acf_pacf_figure(
-                        corr_res["pacf"],
-                        corr_res["conf"],
-                        f"Partial Autocorrelation Function (PACF) — d = {diag_d}",
-                        CRIMSON_DARK,
-                    ),
+                    build_acf_pacf_figure(corr_res["pacf"], corr_res["conf"], f"Partial Autocorrelation Function (PACF) — d = {diag_d}", CRIMSON_DARK),
                     use_container_width=True,
                 )
             st.info(
-                "📖 **Panduan Singkat Membaca Grafik:** Batang yang melewati garis batas putus-putus merah menandakan lag signifikan secara statistik (95%). "
-                "Gunakan grafik **PACF** untuk mengidentifikasi orde **AR (`p`)** dan grafik **ACF** untuk mengidentifikasi orde **MA (`q`)**."
+                "📖 **Panduan Membaca Grafik:** Batang yang melewati batas garis putus-putus merah menunjukkan lag signifikan (95%). "
+                "**PACF** membantu melihat orde AR (`p=1`), dan **ACF** membantu melihat orde MA (`q=1`)."
             )
         except Exception as err:
             st.warning(f"Grafik ACF/PACF tidak dapat dibuat: {err}")
 
     # ==========================================================================
-    # TAB 3: EVALUASI MODEL
+    # HALAMAN 4: DEKOMPOSISI
     # ==========================================================================
-    with tab3:
+    elif nav_page == "Dekomposisi":
+        st.markdown('<div class="section-title">🧩 Dekomposisi Deret Waktu (Tren, Musiman &amp; Residual)</div>', unsafe_allow_html=True)
+        st.caption(
+            "Dekomposisi memisahkan data historis menjadi 3 komponen pembentuk utama: **Tren** (arah jangka panjang), "
+            "**Musiman** (pola berulang periodik), dan **Residual** (fluktuasi acak)."
+        )
+
+        default_period_map = {"Harian": 7, "Mingguan": 4, "Bulanan": 12, "Tahunan": 2}
+        max_allowed_period = max(2, len(ts_clean) // 2)
+        default_period = min(default_period_map.get(freq_label, 7), max_allowed_period)
+
+        dec_col1, dec_col2 = st.columns(2)
+        with dec_col1:
+            decomp_model_label = st.radio(
+                "Model Dekomposisi",
+                options=["Additive (Penjumlahan: Y = T + S + R)", "Multiplicative (Perkalian: Y = T × S × R)"],
+                index=0,
+                horizontal=False,
+            )
+            decomp_model_key = "additive" if decomp_model_label.startswith("Additive") else "multiplicative"
+        with dec_col2:
+            decomp_period = int(
+                st.number_input(
+                    f"Periode Musiman ({unit_label})",
+                    min_value=2,
+                    max_value=max(2, min(365, max_allowed_period)),
+                    value=default_period,
+                    step=1,
+                    help="Contoh: 7 untuk pola mingguan pada data harian, 12 untuk pola tahunan pada data bulanan.",
+                )
+            )
+
+        try:
+            decomp = compute_decomposition(
+                values=tuple(float(x) for x in ts_clean.values),
+                dates_iso=tuple(ts.isoformat() for ts in ts_clean.index),
+                model_type=decomp_model_key,
+                period=decomp_period,
+            )
+            trend_s = decomp["trend"].dropna()
+            seasonal_s = decomp["seasonal"].dropna()
+            resid_s = decomp["resid"].dropna()
+
+            dc1, dc2, dc3 = st.columns(3)
+            with dc1:
+                st.markdown(
+                    render_kpi_card(
+                        "Rentang Komponen Tren",
+                        f"{format_id_number(float(trend_s.min()))} — {format_id_number(float(trend_s.max()))}",
+                        f"Rata-rata tren: {format_id_number(float(trend_s.mean()))}",
+                    ),
+                    unsafe_allow_html=True,
+                )
+            with dc2:
+                st.markdown(
+                    render_kpi_card(
+                        f"Rentang Musiman (p = {decomp_period})",
+                        f"{format_id_number(float(seasonal_s.min()), 2)} — {format_id_number(float(seasonal_s.max()), 2)}",
+                        "Amplitudo efek periodik",
+                    ),
+                    unsafe_allow_html=True,
+                )
+            with dc3:
+                st.markdown(
+                    render_kpi_card(
+                        "Std. Deviasi Residual",
+                        format_id_number(float(resid_s.std()), 2),
+                        f"Rata-rata residual: {format_id_number(float(resid_s.mean()), 2)}",
+                    ),
+                    unsafe_allow_html=True,
+                )
+
+            st.markdown("<br>", unsafe_allow_html=True)
+            fig_decomp = build_decomposition_chart(
+                decomp=decomp,
+                target_col=target_col,
+                model_label="Additive" if decomp_model_key == "additive" else "Multiplicative",
+                period=decomp_period,
+            )
+            st.plotly_chart(fig_decomp, use_container_width=True)
+        except Exception as err:
+            st.warning(f"⚠️ Dekomposisi tidak dapat dihitung: {err}")
+
+    # ==========================================================================
+    # HALAMAN 5: EVALUASI
+    # ==========================================================================
+    elif nav_page == "Evaluasi":
         st.markdown(
             f'<div class="section-title">🎯 Evaluasi Kinerja Model ARIMA{selected_order} (Split {train_ratio}% : {100 - train_ratio}%)</div>',
             unsafe_allow_html=True,
         )
 
-        try:
-            train_fit, train_warnings = fit_arima_safely(train_s, selected_order)
-            fc_test = train_fit.get_forecast(steps=len(test_s))
-            pred_mean = pd.Series(fc_test.predicted_mean.values, index=test_s.index)
-            pred_ci = pd.DataFrame(
-                fc_test.conf_int(alpha=0.05).values,
-                index=test_s.index,
-                columns=["lower", "upper"],
-            )
-            metrics = compute_metrics(test_s.values, pred_mean.values)
-        except Exception as err:
-            st.error(f"❌ **Gagal Melakukan Evaluasi Model:** {err}")
+        if eval_err or eval_res is None:
+            st.error(f"❌ **Gagal Melakukan Evaluasi Model:** {eval_err}")
             st.stop()
 
-        if train_warnings:
-            st.warning(
-                "⚠️ Model memberikan peringatan konvergensi saat pelatihan pada data latih. "
-                "Periksa metrik evaluasi atau coba mode Auto-ARIMA untuk kestabilan optimal."
-            )
+        if eval_res["train_warnings"]:
+            st.warning("⚠️ Model memberikan peringatan konvergensi ringan saat pelatihan pada data latih.")
+
+        metrics = eval_res["metrics"]
+        pred_mean = eval_res["pred_mean"]
+        pred_ci = eval_res["pred_ci"]
 
         m1, m2, m3, m4 = st.columns(4)
         mape_str = f"{metrics['mape']:.2f}%" if np.isfinite(metrics["mape"]) else "N/A"
@@ -1921,9 +2337,9 @@ def main() -> None:
         with m4:
             st.markdown(
                 render_kpi_card(
-                    "AIC / BIC Model",
-                    f"{train_fit.aic:.1f}",
-                    f"BIC: {train_fit.bic:.1f} | Orde: {selected_order}",
+                    "AIC / BIC Model Latih",
+                    f"{eval_res['aic']:.1f}",
+                    f"BIC: {eval_res['bic']:.1f} | Orde: {selected_order}",
                 ),
                 unsafe_allow_html=True,
             )
@@ -1940,23 +2356,22 @@ def main() -> None:
         )
         st.plotly_chart(fig_eval, use_container_width=True)
 
-        if auto_candidates_df is not None and not auto_candidates_df.empty:
-            with st.expander("🏆 Kandidat Terbaik Auto-ARIMA (Berdasarkan AIC Terendah)", expanded=True):
-                st.dataframe(auto_candidates_df.head(10), use_container_width=True, hide_index=True)
+        st.markdown('<div class="section-title">🧮 Parameter Estimasi Model Latih ARIMA(1, 1, 1)</div>', unsafe_allow_html=True)
+        st.dataframe(eval_res["params_df"], use_container_width=True, hide_index=True)
 
         with st.expander("📄 Ringkasan Statistik Lengkap Model (ARIMA Summary)", expanded=False):
-            st.code(train_fit.summary().as_text(), language="text")
+            st.code(eval_res["summary_text"], language="text")
 
     # ==========================================================================
-    # TAB 4: HASIL PERAMALAN
+    # HALAMAN 6: PERAMALAN
     # ==========================================================================
-    with tab4:
+    elif nav_page == "Peramalan":
         st.markdown(
             f'<div class="section-title">🚀 Peramalan {n_periods} {unit_label} ke Depan — ARIMA{selected_order}</div>',
             unsafe_allow_html=True,
         )
         st.caption(
-            "Model dilatih ulang menggunakan seluruh data historis (Latih + Uji) agar proyeksi masa depan menangkap pola paling mutakhir."
+            "Model **ARIMA(1, 1, 1)** dilatih ulang menggunakan seluruh data historis (Latih + Uji) agar proyeksi masa depan menangkap pola paling mutakhir."
         )
 
         if forecast_err or forecast_df is None:
@@ -1964,15 +2379,11 @@ def main() -> None:
             st.stop()
 
         if full_warnings:
-            st.warning(
-                "⚠️ Terjadi peringatan konvergensi ringan saat melatih model akhir. "
-                "Anda dapat mencoba kombinasi (p, d, q) lain atau mengaktifkan Auto-ARIMA."
-            )
+            st.warning("⚠️ Terjadi peringatan konvergensi ringan saat melatih model akhir ARIMA(1, 1, 1).")
 
         future_dates = pd.DatetimeIndex(forecast_df["Tanggal"])
         last_actual = float(ts_clean.iloc[-1])
 
-        # KPI Ringkasan Peramalan
         next_pred = float(forecast_df["Prediksi"].iloc[0])
         avg_pred = float(forecast_df["Prediksi"].mean())
         min_pred = float(forecast_df["Prediksi"].min())
@@ -1982,7 +2393,7 @@ def main() -> None:
 
         f1, f2, f3, f4 = st.columns(4)
         with f1:
-            d1_pct = forecast_df["Perubahan vs Terakhir (%)"].iloc[0]
+            d1_pct = float(forecast_df["Perubahan vs Terakhir (%)"].iloc[0])
             st.markdown(
                 render_kpi_card(
                     f"Prediksi {unit_label} Berikutnya",
@@ -2025,7 +2436,6 @@ def main() -> None:
 
         st.markdown("<br>", unsafe_allow_html=True)
 
-        # Kontrol tampilan histori pada grafik ramalan
         window_options = {
             f"14 {unit_label} Terakhir": 14,
             f"30 {unit_label} Terakhir": 30,
@@ -2050,7 +2460,6 @@ def main() -> None:
         )
         st.plotly_chart(fig_forecast, use_container_width=True)
 
-        # Tabel & Download CSV
         tbl_col, dl_col = st.columns([3, 1])
         with tbl_col:
             st.markdown('<div class="section-title">📅 Tabel Rincian Hasil Peramalan</div>', unsafe_allow_html=True)
@@ -2061,22 +2470,13 @@ def main() -> None:
             st.download_button(
                 label="⬇️ Download Hasil CSV",
                 data=csv_bytes,
-                file_name=f"hasil_peramalan_arima_{n_periods}_{unit_label.lower()}.csv",
+                file_name=f"hasil_peramalan_arima111_{n_periods}_{unit_label.lower()}.csv",
                 mime="text/csv",
                 use_container_width=True,
             )
 
         st.markdown("<div style='height: 6px;'></div>", unsafe_allow_html=True)
-
-        display_fc_df = forecast_df.copy()
-        display_fc_df["Tanggal"] = pd.to_datetime(display_fc_df["Tanggal"]).dt.strftime("%Y-%m-%d")
-        display_fc_df["Prediksi"] = display_fc_df["Prediksi"].apply(lambda x: format_id_number(x, 0))
-        display_fc_df["Batas Bawah (95%)"] = display_fc_df["Batas Bawah (95%)"].apply(lambda x: format_id_number(x, 0))
-        display_fc_df["Batas Atas (95%)"] = display_fc_df["Batas Atas (95%)"].apply(lambda x: format_id_number(x, 0))
-        display_fc_df["Perubahan vs Terakhir (%)"] = display_fc_df["Perubahan vs Terakhir (%)"].apply(
-            lambda x: f"{'+' if x > 0 else ''}{x:.2f}%"
-        )
-        st.dataframe(display_fc_df, use_container_width=True, hide_index=True)
+        st.dataframe(format_forecast_display_df(forecast_df), use_container_width=True, hide_index=True)
 
         st.markdown("<br>", unsafe_allow_html=True)
         st.markdown(
@@ -2091,6 +2491,104 @@ def main() -> None:
             unit_label=unit_label,
         )
         st.plotly_chart(fig_detail, use_container_width=True)
+
+        if full_meta is not None:
+            with st.expander("🧮 Detail Parameter & Ringkasan Model Penuh ARIMA(1, 1, 1)", expanded=False):
+                st.dataframe(full_meta["params_df"], use_container_width=True, hide_index=True)
+                st.code(full_meta["summary_text"], language="text")
+
+    # ==========================================================================
+    # HALAMAN 7: UNDUH
+    # ==========================================================================
+    elif nav_page == "Unduh":
+        st.markdown('<div class="section-title">⬇️ Pusat Unduhan Laporan &amp; Data ARIMA(1, 1, 1)</div>', unsafe_allow_html=True)
+        st.caption(
+            "Unduh hasil peramalan, gabungan data historis bersih + proyeksi, maupun laporan Excel multi-sheet untuk bahan presentasi atau laporan."
+        )
+
+        if forecast_err or forecast_df is None:
+            st.error(f"❌ **Hasil Peramalan Belum Tersedia untuk Diunduh:** {forecast_err}")
+            st.stop()
+
+        export_fc_df = forecast_df.copy()
+        export_fc_df["Tanggal"] = pd.to_datetime(export_fc_df["Tanggal"]).dt.strftime("%Y-%m-%d")
+        csv_fc_bytes = export_fc_df.to_csv(index=False).encode("utf-8-sig")
+
+        combined_export_df = build_combined_export_df(display_df, target_col, forecast_df, selected_order)
+        csv_comb_bytes = combined_export_df.to_csv(index=False).encode("utf-8-sig")
+
+        excel_bytes = build_download_excel_bytes(
+            dataset_label=dataset_label,
+            freq_label=freq_label,
+            unit_label=unit_label,
+            target_col=target_col,
+            periode_str=periode_str,
+            n_obs=len(ts_clean),
+            train_ratio=train_ratio,
+            order=selected_order,
+            full_meta=full_meta,
+            eval_res=eval_res,
+            test_s=test_s,
+            forecast_df=forecast_df,
+            display_df=display_df,
+        )
+
+        u1, u2, u3 = st.columns(3)
+        with u1:
+            st.markdown(
+                render_kpi_card(
+                    "1. CSV Hasil Peramalan",
+                    f"{len(export_fc_df)} Baris",
+                    "Berisi Tanggal, Prediksi, Batas Bawah/Atas 95%, % Perubahan",
+                ),
+                unsafe_allow_html=True,
+            )
+            st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+            st.download_button(
+                label=f"⬇️ Download CSV Ramalan ({n_periods} {unit_label})",
+                data=csv_fc_bytes,
+                file_name=f"hasil_peramalan_arima111_{n_periods}_{unit_label.lower()}.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+        with u2:
+            st.markdown(
+                render_kpi_card(
+                    "2. CSV Gabungan Lengkap",
+                    f"{len(combined_export_df)} Baris",
+                    "Data historis bersih disambung dengan proyeksi masa depan",
+                ),
+                unsafe_allow_html=True,
+            )
+            st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+            st.download_button(
+                label="⬇️ Download CSV Gabungan",
+                data=csv_comb_bytes,
+                file_name=f"data_gabungan_arima111_{n_periods}_{unit_label.lower()}.csv",
+                mime="text/csv",
+                use_container_width=True,
+            )
+        with u3:
+            st.markdown(
+                render_kpi_card(
+                    "3. Laporan Excel (.xlsx)",
+                    "4 Sheet Lengkap",
+                    "Ringkasan Model, Ramalan, Evaluasi Uji, & Data Historis",
+                ),
+                unsafe_allow_html=True,
+            )
+            st.markdown("<div style='height:8px;'></div>", unsafe_allow_html=True)
+            st.download_button(
+                label="⬇️ Download Laporan Excel (.xlsx)",
+                data=excel_bytes,
+                file_name=f"laporan_lengkap_arima111_{n_periods}_{unit_label.lower()}.xlsx",
+                mime="application/vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                use_container_width=True,
+            )
+
+        st.markdown("<br>", unsafe_allow_html=True)
+        st.markdown('<div class="section-title">👁️ Pratinjau Hasil Peramalan yang Siap Diunduh</div>', unsafe_allow_html=True)
+        st.dataframe(format_forecast_display_df(forecast_df), use_container_width=True, hide_index=True)
 
 
 if __name__ == "__main__":
